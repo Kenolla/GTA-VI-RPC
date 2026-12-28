@@ -70,6 +70,22 @@ fn yes_no(v: &str) -> Option<bool> {
     match v { "true" | "on" | "yes" => Some(true), "false" | "off" | "no" => Some(false), _ => None }
 }
 
+/// Logging is independent of the presence look. An omitted key enables it. An invalid value disables it.
+pub fn logging(toml: &str) -> bool {
+    match setting(toml, "logging") {
+        None => true,
+        Some(v) => yes_no(&v).unwrap_or(false),
+    }
+}
+
+/// The first log entry precedes the regular settings loop. If the file is locked, wait for a successful reload.
+pub fn logging_at_start(path: &std::path::Path) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => logging(&decode(&bytes)),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// vi_rpc.toml's bytes as text: UTF-16 when it starts with a UTF-16 byte-order mark (Notepad's "Unicode"), else UTF-8
 /// with anything that isn't (an ANSI accent in a comment) replaced, so such a file still gives its settings.
 pub fn decode(bytes: &[u8]) -> String {
@@ -130,6 +146,36 @@ pub fn parse(toml: &str) -> (Settings, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn logging_is_independent_of_presence() {
+        assert!(logging(""));
+        assert!(logging("look = streamer\n# logging = off"));
+        assert!(logging("logging = off\nLOGGING = \"On\" # last line wins"));
+        assert!(!logging("\u{feff}LOGGING = off\r\n"));
+        assert!(!logging("logging = maybe"));
+        for (on, off) in [("on", "off"), ("true", "false"), ("yes", "no")] {
+            assert!(logging(&format!("logging = {on}")));
+            assert!(!logging(&format!("logging = {off}")));
+        }
+        assert_eq!(parse("look = minimal\nlogging = off"), parse("look = minimal\nlogging = on"));
+    }
+
+    #[test]
+    fn startup_logging_reads_the_same_windows_settings() {
+        let dir = std::env::temp_dir().join(format!("vi_rpc_log_test_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("vi_rpc.toml");
+        assert!(logging_at_start(&path));
+        assert!(!logging_at_start(&dir)); // an existing path that cannot be read as a file
+        let utf16: Vec<u8> = "\u{feff}logging = off\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&path, utf16).unwrap();
+        assert!(!logging_at_start(&path));
+        std::fs::write(&path, "logging = true").unwrap();
+        assert!(logging_at_start(&path));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn looks_and_switches() {
         assert_eq!(parse(""), (Settings::default(), vec![]));
