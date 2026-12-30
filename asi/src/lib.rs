@@ -44,15 +44,33 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 // The updater and the presence thread share this switch. Stay quiet until startup reads it.
 static LOGGING_ENABLED: AtomicBool = AtomicBool::new(false);
 static LINES: AtomicUsize = AtomicUsize::new(0);
+/// Held for each line and while logging is switched (set_logging): no thread writes after the line that says it is off.
+static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when the presence thread ends (a bug of ours that panicked, or a start that stopped): update.rs does not confirm
 /// a new version then.
 static PRESENCE_DOWN: AtomicBool = AtomicBool::new(false);
 const MAX_LINES: usize = 5000;
 
 /// Log file next to the DLL: vi_rpc.log (append; each line cut to 500 characters, at most MAX_LINES lines a session).
-/// Check for rotation only on the first enabled write, even if logging starts mid-session.
+/// Nothing is written with `logging = off` (vi_rpc.toml). Over 1 MiB at the first write of a session, even one that
+/// begins mid-session, it becomes vi_rpc.old.log and a new one begins (rotate_log).
 pub fn log(msg: &str) {
+    let _held = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !LOGGING_ENABLED.load(Ordering::Relaxed) { return; }
+    write_line(msg);
+}
+
+/// vi_rpc.toml's `logging` (read again): a last line before it goes quiet, so that a log which stops says why, and a
+/// first one when it comes back.
+fn set_logging(enabled: bool) {
+    let _held = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let was = LOGGING_ENABLED.swap(enabled, Ordering::Relaxed);
+    if was && !enabled { write_line("logging off (vi_rpc.toml)"); }
+    if enabled && !was { write_line("logging on (vi_rpc.toml)"); }
+}
+
+/// One line into vi_rpc.log, under LOG_LOCK.
+fn write_line(msg: &str) {
     static ROTATE: std::sync::Once = std::sync::Once::new();
     ROTATE.call_once(rotate_log);
     let n = LINES.fetch_add(1, Ordering::Relaxed);
@@ -489,9 +507,9 @@ fn run() {
                 toml_unreadable = false;
                 unreadable_since = None;
                 // Apply this before reporting other settings. A logging change alone leaves sent_key intact.
-                let enabled = settings::logging(&text);
-                let was_enabled = LOGGING_ENABLED.swap(enabled, Ordering::Relaxed);
-                if enabled && !was_enabled { log("logging enabled"); }
+                let (enabled, bad_logging) = settings::logging(&text);
+                set_logging(enabled);
+                if let Some(b) = bad_logging { log(&format!("vi_rpc.toml: \"{b}\" is not a value it takes; logging stays on")); }
                 let (s, bad) = settings::parse(&text);
                 for b in &bad { log(&format!("vi_rpc.toml: \"{b}\" is not a value it takes; the look's own is used")); }
                 if settings::damaged(&text) {
